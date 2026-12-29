@@ -1,0 +1,174 @@
+----
+import {
+  "moonbitlang/core/archive/zip",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/async/stdio",
+  "moonbitlang/core/env",
+  "moonbitlang/core/path",
+}
+----
+
+///|
+/// Verify distribution contents and test the extracted MoonBit module on Linux.
+
+///|
+async fn repo_root() -> String {
+  let result = @process.run(
+    "git",
+    ["rev-parse", "--show-toplevel"],
+    stdout=Collect,
+    stderr=Inherit,
+    accepted_exit_code=code => code == 0,
+  )
+  result.stdout_text().trim().to_owned()
+}
+
+///|
+fn split_lines(text : String) -> Array[String] {
+  let lines : Array[String] = []
+  for raw in text.split("\n") {
+    let line = match raw.strip_suffix("\r") {
+      Some(stripped) => stripped.to_owned()
+      None => raw.to_owned()
+    }
+    if !line.is_empty() {
+      lines.push(line)
+    }
+  }
+  lines
+}
+
+///|
+fn is_safe_archive_path(name : String) -> Bool {
+  if name.is_empty() || name.has_prefix("/") || name.has_prefix("\\") {
+    return false
+  }
+  if name.length() >= 2 && name.code_unit_at(1) == ':' {
+    return false
+  }
+  for segment in name.split("/") {
+    for sub in segment.split("\\") {
+      if sub == ".." {
+        return false
+      }
+    }
+  }
+  true
+}
+
+///|
+async fn run_checked(cmd : String, args : Array[String], cwd? : String) -> Unit {
+  let _ = match cwd {
+    Some(dir) =>
+      @process.run(cmd, args, cwd=dir, accepted_exit_code=code => code == 0)
+    None => @process.run(cmd, args, accepted_exit_code=code => code == 0)
+  }
+}
+
+///|
+async fn check_package() -> Unit {
+  let root = repo_root()
+  run_checked("moon", ["package"], cwd=root)
+  let publish_dir = root + "/_build/publish"
+  let archives : Array[String] = []
+  for entry in @fs.readdir(publish_dir, sort=true) {
+    if entry.has_suffix(".zip") {
+      archives.push(publish_dir + "/" + entry)
+    }
+  }
+  guard archives is [archive_path] else {
+    fail(
+      "expected exactly 1 archive in \{publish_dir}, found \{archives.length()}",
+    )
+  }
+  let ls_result = @process.run(
+    "git",
+    ["ls-files", "vendor/temporal-sdk-core"],
+    cwd=root,
+    stdout=Collect,
+    stderr=Inherit,
+    accepted_exit_code=code => code == 0,
+  )
+  let vendored = split_lines(ls_result.stdout_text())
+  let required : Array[String] = [
+    ..vendored, "moon.mod", "moon.pkg", "temporal_mbt_bridge.c", "core_test.mbt",
+  ]
+  let extracted = @fs.tmpdir(prefix="temporal-package-")
+  defer @fs.remove(extracted, recursive=true, allow_missing=true)
+  let archive = @zip.read_all(@fs.read_binary(archive_path))
+  let entries = archive.entries()
+  for entry in entries {
+    let name = entry.name()
+    guard is_safe_archive_path(name) else {
+      fail("unsafe archive path: \{name}")
+    }
+    guard !name.contains("/target/") && !name.has_prefix("_build/") else {
+      fail("unexpected build artifact in archive: \{name}")
+    }
+  }
+  for name in required {
+    guard archive.get(name) is Some(archived_bytes) else {
+      fail("missing required archive entry: \{name}")
+    }
+    let disk_bytes = @fs.read_binary(root + "/" + name)
+    guard archived_bytes == disk_bytes[:] else {
+      fail("archive entry differs from workspace file: \{name}")
+    }
+  }
+  for entry in entries {
+    let name = entry.name()
+    let dest = extracted + "/" + name
+    if name.has_suffix("/") {
+      @fs.mkdir(dest, recursive=true, allow_existing=true)
+    } else {
+      let parent = @path.Path(dest).dirname().to_string()
+      if parent != "" && parent != "." {
+        @fs.mkdir(parent, recursive=true, allow_existing=true)
+      }
+      @fs.write_binary(dest, entry.data(), create_mode=CreateOrTruncate)
+    }
+  }
+  // The clean Linux checkout already built these byte-identical vendored Rust
+  // sources. Reuse only that static-library output; compile and test MoonBit
+  // and its C stub from the extracted distribution.
+  let vendor = "vendor/temporal-sdk-core"
+  @fs.symlink(
+    target=root + "/" + vendor + "/target",
+    extracted + "/" + vendor + "/target",
+  )
+  let stamp = vendor + "/VENDOR.stamp"
+  run_checked("touch", ["-r", root + "/" + stamp, extracted + "/" + stamp])
+  run_checked("moon", ["check", "--target", "native"], cwd=extracted)
+  run_checked("moon", ["test", "--target", "native"], cwd=extracted)
+  println(
+    "Verified \{entries.length()} archive members, including all \{vendored.length()} vendored Rust files.",
+  )
+}
+
+///|
+fn usage() -> String {
+  "Usage: moon run --target native scripts/check_package.mbtx [-- --help]"
+}
+
+///|
+fn main {
+  let args = @env.args()[1:]
+  match args {
+    [] => ()
+    ["--help"] | ["-h"] => {
+      println(usage())
+      return
+    }
+    _ => {
+      @stdio.stderr.text.write("Unknown arguments. \{usage()}\n")
+      @env.exit(1)
+    }
+  }
+  check_package() catch {
+    err => {
+      @stdio.stderr.text.write("\{err}\n")
+      @env.exit(1)
+    }
+  }
+}
