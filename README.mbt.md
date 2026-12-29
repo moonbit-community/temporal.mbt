@@ -31,7 +31,7 @@ Normal package builds require:
 - A C compiler and linker for MoonBit native stubs.
 - Protocol Buffers compiler (`protoc`), available on `PATH` or selected by `PROTOC`.
 
-Normal builds do not require Node.js or a checked-out Temporal SDK submodule.
+Normal builds do not require a checked-out Temporal SDK submodule.
 The committed vendor snapshot includes the generated Temporal protobuf descriptor
 set, but the transitive `prost-wkt-types` dependency still invokes `protoc` for its
 well-known types. On Debian or Ubuntu, install it with
@@ -65,13 +65,13 @@ The vendor snapshot can be checked against the pinned `temporal-sdk` submodule
 commit:
 
 ```sh
-node scripts/vendor_temporal_core.mjs --check
+moon run --target native scripts/vendor_temporal_core.mbtx -- --check
 ```
 
 Refreshing the vendor snapshot is a maintainer operation:
 
 ```sh
-node scripts/vendor_temporal_core.mjs
+moon run --target native scripts/vendor_temporal_core.mbtx
 ```
 
 That command copies the required Temporal SDK Core files into
@@ -310,8 +310,8 @@ build input used by normal package users.
 After updating the submodule, refresh and verify:
 
 ```sh
-node scripts/vendor_temporal_core.mjs
-node scripts/vendor_temporal_core.mjs --check
+moon run --target native scripts/vendor_temporal_core.mbtx
+moon run --target native scripts/vendor_temporal_core.mbtx -- --check
 moon test --target native
 ```
 
